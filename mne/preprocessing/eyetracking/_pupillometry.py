@@ -5,7 +5,6 @@
 import numpy as np
 
 from ..._fiff.constants import FIFF
-from ...annotations import _annotations_starts_stops
 from ...io import BaseRaw
 from ...utils import _check_preload, _validate_type, logger, warn
 
@@ -58,14 +57,11 @@ def interpolate_blinks(raw, buffer=0.05, match="BAD_blink", interpolate_gaze=Fal
     if isinstance(match, str):
         match = [match]
 
-    # get the blink annotations
-    blink_annots = [annot for annot in raw.annotations if annot["description"] in match]
-    if not blink_annots:
+    matched = np.isin(raw.annotations.description, match)
+    if not matched.any():
         warn(f"No annotations matching {match} found. Aborting.")
         return raw
-    _interpolate_blinks(
-        raw, buffer, blink_annots, interpolate_gaze=interpolate_gaze, match=match
-    )
+    _interpolate_blinks(raw, buffer, matched, interpolate_gaze=interpolate_gaze)
 
     # remove bad from the annotation description
     for desc in match:
@@ -75,15 +71,14 @@ def interpolate_blinks(raw, buffer=0.05, match="BAD_blink", interpolate_gaze=Fal
     return raw
 
 
-def _interpolate_blinks(raw, buffer, blink_annots, interpolate_gaze, match):
+def _interpolate_blinks(raw, buffer, matched, interpolate_gaze):
     """Interpolate eyetracking signals during blinks in-place."""
     logger.info("Interpolating missing data during blinks...")
     pre_buffer, post_buffer = buffer
-    # Derive the start/stop time (in seconds) of every matched annotation. Passing
-    # ``match`` (rather than re-querying a hardcoded ``"BAD_blink"``) ensures all
-    # descriptions in ``match`` are interpolated over and that the start/stop times
-    # stay aligned with ``blink_annots`` in the loop below.
-    starts, ends = _annotations_starts_stops(raw, match)
+    blink_annots = raw.annotations[matched]
+    onsets, offsets = raw.get_annotation_spans()
+    starts = raw.time_as_index(onsets[matched], use_rounding=True)
+    ends = raw.time_as_index(offsets[matched], use_rounding=True)
     starts = (starts / raw.info["sfreq"]) - pre_buffer
     ends = (ends / raw.info["sfreq"]) + post_buffer
     start_indices = np.searchsorted(raw.times, starts, side="left")

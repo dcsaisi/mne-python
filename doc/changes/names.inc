@@ -107,6 +107,7 @@
 .. _David Haslacher: https://github.com/davidhaslacher
 .. _David Julien: https://github.com/Swy7ch
 .. _David Sabbagh: https://github.com/DavidSabbagh
+.. _dcsaisi: https://github.com/dcsaisi
 .. _Deep Kaur: https://github.com/Dpereaptkhamur-13
 .. _Deepesh Sonar: https://github.com/Deepnar
 .. _Denis Engemann: https://denis-engemann.de

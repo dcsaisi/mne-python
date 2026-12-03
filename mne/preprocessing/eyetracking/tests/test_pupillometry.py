@@ -73,25 +73,26 @@ def test_interpolate_blinks(buffer, match, cause_error, interpolate_gaze, crop):
         assert not np.isnan(data[1, blink_ind]).any()  # right eye
 
 
-def _pupil_raw_with_gaps():
+def _pupil_raw_with_gaps(unmatched):
     """Synthetic pupil Raw with two missing segments at known sample ranges."""
     info = create_info(["pupil_left", "pupil_right"], 100.0, ["pupil", "pupil"])
     data = np.ones((2, 1000)) * 5.0
-    data[:, 100:150] = 0.0  # a blink
-    data[:, 600:650] = 0.0  # a non-blink gap (e.g. NaN/dropout)
-    raw = RawArray(data, info)
+    data[:, 100:150] = 0.0  # an unmatched gap
+    data[:, 600:650] = 0.0  # a blink
+    raw = RawArray(data, info, first_samp=1000)
     raw.set_annotations(
         Annotations(
             onset=[1.0, 6.0],
             duration=[0.5, 0.5],
-            description=["BAD_blink", "BAD_NAN"],
+            description=[unmatched, "BAD_blink"],
             ch_names=[("pupil_left", "pupil_right"), ("pupil_left", "pupil_right")],
         )
     )
     return raw
 
 
-def test_interpolate_blinks_respects_match():
+@pytest.mark.parametrize("unmatched", ["BAD_NAN", "BAD_blink_other", "bad_blink"])
+def test_interpolate_blinks_respects_match(unmatched):
     """All descriptions in ``match`` are interpolated, not just ``BAD_blink``.
 
     Regression test for #13880: ``interpolate_blinks`` exposes a ``match``
@@ -100,15 +101,15 @@ def test_interpolate_blinks_respects_match():
     from :func:`mne.preprocessing.annotate_nan`) was silently ignored.
     """
     # default match="BAD_blink": only the blink gap is filled, the other remains
-    raw = _pupil_raw_with_gaps()
+    raw = _pupil_raw_with_gaps(unmatched)
     interpolate_blinks(raw, buffer=(0.0, 0.0))
     data = raw.get_data()
-    assert not np.any(data[:, 100:150] == 0.0)  # blink interpolated
-    assert np.all(data[:, 600:650] == 0.0)  # unmatched gap untouched
+    assert np.all(data[:, 100:150] == 0.0)  # unmatched gap untouched
+    assert not np.any(data[:, 600:650] == 0.0)  # blink interpolated
 
     # match both descriptions: both gaps are interpolated
-    raw = _pupil_raw_with_gaps()
-    interpolate_blinks(raw, buffer=(0.0, 0.0), match=["BAD_blink", "BAD_NAN"])
+    raw = _pupil_raw_with_gaps(unmatched)
+    interpolate_blinks(raw, buffer=(0.0, 0.0), match=["BAD_blink", unmatched])
     data = raw.get_data()
     assert not np.any(data[:, 100:150] == 0.0)
     assert not np.any(data[:, 600:650] == 0.0)
