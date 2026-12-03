@@ -15,7 +15,7 @@ from ..._fiff.open import _fiff_get_fid, _get_next_fname, fiff_open
 from ..._fiff.tag import _call_dict, read_tag
 from ..._fiff.tree import dir_tree_find
 from ..._fiff.utils import _check_bids_path_split, _mult_cal_one
-from ...annotations import Annotations, _read_annotations_fif
+from ...annotations import Annotations, _annotations_starts_stops, _read_annotations_fif
 from ...channels import fix_mag_coil_types
 from ...event import AcqParserFIF
 from ...utils import (
@@ -184,14 +184,22 @@ class Raw(BaseRaw):
         self.set_annotations(raws[0].annotations, emit_warning=False)
 
         # Add annotations for in-data skips
+        stored_starts, stored_stops = _annotations_starts_stops(self, "BAD_ACQ_SKIP")
+        stored_skips = set(zip(stored_starts, stored_stops))
         for extra in self._raw_extras:
             mask = [ent is None for ent in extra["ent"]]
             start = extra["bounds"][:-1][mask]
-            stop = extra["bounds"][1:][mask] - 1
-            duration = (stop - start + 1.0) / self.info["sfreq"]
+            stop = extra["bounds"][1:][mask]
+            # 已写入的标注与 FIF 数据跳段是同一采样区间时，只保留一份。
+            keep = [
+                (s - self.first_samp, e - self.first_samp) not in stored_skips
+                for s, e in zip(start, stop)
+            ]
+            for s, e in zip(start[keep], stop[keep]):
+                stored_skips.add((s - self.first_samp, e - self.first_samp))
             annot = Annotations(
-                onset=(start / self.info["sfreq"]),
-                duration=duration,
+                onset=start[keep] / self.info["sfreq"],
+                duration=(stop[keep] - start[keep]) / self.info["sfreq"],
                 description="BAD_ACQ_SKIP",
                 orig_time=self.info["meas_date"],
             )

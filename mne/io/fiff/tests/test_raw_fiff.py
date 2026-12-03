@@ -127,6 +127,25 @@ def test_acq_skip(tmp_path):
         raw.save(fname, buffer_size_sec=2.0, overwrite=True)
 
 
+@pytest.mark.parametrize("first_samp", [0, 20])
+@pytest.mark.parametrize("meas_date", [None, 1000])
+def test_acq_skip_annotation_not_duplicated(tmp_path, first_samp, meas_date):
+    """Do not add a second annotation for an already stored FIF data skip."""
+    raw = RawArray(
+        np.ones((1, 30)), create_info(["EEG 001"], 10, "eeg"), first_samp=first_samp
+    )
+    raw.set_meas_date(meas_date)
+    raw.set_annotations(Annotations([1], [1], ["BAD_ACQ_SKIP"]))
+    fname = tmp_path / "skip-raw.fif"
+    raw.save(fname, buffer_size_sec=1)
+
+    restored = read_raw_fif(fname, preload=False)
+    assert_array_equal(restored.annotations.description, ["BAD_ACQ_SKIP"])
+    assert_allclose(restored.annotations.onset, raw.annotations.onset)
+    assert_allclose(restored.annotations.duration, [1])
+    assert_array_equal(restored.get_data(reject_by_annotation="omit"), np.ones((1, 20)))
+
+
 def test_fix_types():
     """Test fixing of channel types."""
     for fname, change, bads in (

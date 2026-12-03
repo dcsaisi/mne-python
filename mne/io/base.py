@@ -106,6 +106,8 @@ from ..utils import (
 from ..utils._typing import Color, FileLike, Self
 from ._preload_cache import _raw_preload_auto
 
+_VIRTUAL_GAP_KEY = "__mne_virtual_gap__"
+
 if TYPE_CHECKING:
     # Heavy/optional deps kept out of the runtime import path (see
     # mne/tests/test_import_nesting.py); referenced only via string annotations.
@@ -516,17 +518,21 @@ class BaseRaw(
                 raise ValueError("Bad array indexing, could be a bug")
             n_read = stop_file - start_file
             this_sl = slice(offset, offset + n_read)
-            # reindex back to original file
-            orig_idx = _convert_slice(self._read_picks[fi][need_idx])
-            _ReadSegmentFileProtector(self)._read_segment_file(
-                data[:, this_sl],
-                orig_idx,
-                fi,
-                int(start_file),
-                int(stop_file),
-                cals,
-                mult,
-            )
+            if self._raw_extras[fi].get(_VIRTUAL_GAP_KEY, False):
+                # 缺口没有原始采样文件，按需返回零值供 BAD_ACQ_SKIP 排除。
+                data[:, this_sl] = 0
+            else:
+                # reindex back to original file
+                orig_idx = _convert_slice(self._read_picks[fi][need_idx])
+                _ReadSegmentFileProtector(self)._read_segment_file(
+                    data[:, this_sl],
+                    orig_idx,
+                    fi,
+                    int(start_file),
+                    int(stop_file),
+                    cals,
+                    mult,
+                )
             offset += n_read
         return data
 
@@ -3127,9 +3133,13 @@ class BaseRaw(
 
     @fill_doc_static("preload_concatenate")
     def append(
-        self, raws: "BaseRaw | list[BaseRaw]", preload: bool | str | None = None
+        self,
+        raws: "BaseRaw | list[BaseRaw]",
+        preload: bool | str | None = None,
+        *,
+        fill_gaps: bool = False,
     ) -> None:
-        """Concatenate raw instances as if they were continuous.
+        """Concatenate raw instances, optionally preserving recording gaps.
 
         .. note:: Boundaries of the raw files are annotated bad. If you wish to
                   use the data as continuous recording, you can remove the
@@ -3150,6 +3160,12 @@ class BaseRaw(
             The caller owns the file and is responsible for removing it after the
             Raw object is no longer in use. If preload is None, preload=True or False
             is inferred using the preload status of the instances passed in.
+        fill_gaps : bool
+            If True, use measurement dates to insert zero-valued samples between
+            recordings. The inserted intervals are marked ``BAD_ACQ_SKIP``.
+            The dates must use the same clock; recordings must not overlap.
+            When preloading is disabled, the zeros are generated only when read.
+            Preloading allocates the inserted samples in memory. Defaults to False.
         """
         if isinstance(raws, BaseRaw):
             raw_list: list[BaseRaw] = [raws]
@@ -3159,6 +3175,7 @@ class BaseRaw(
         # make sure the raws are compatible
         all_raws: list = [self]
         all_raws += raw_list
+        gap_samples = _get_gap_samples(all_raws) if fill_gaps else [0] * len(raw_list)
         _check_raw_compatibility(all_raws)
 
         # deal with preloading data first (while files are separate)
@@ -3176,7 +3193,10 @@ class BaseRaw(
         else:
             # do the concatenation ourselves since preload might be a string
             nchan = self.info["nchan"]
-            c_ns = np.cumsum([rr.n_times for rr in ([self] + raw_list)])
+            c_ns = np.cumsum(
+                [self.n_times]
+                + [rr.n_times + gap for rr, gap in zip(raw_list, gap_samples)]
+            )
             nsamp = c_ns[-1]
 
             if not self.preload:
@@ -3190,12 +3210,15 @@ class BaseRaw(
             _data[:, 0 : c_ns[0]] = this_data
 
             for ri in range(len(raw_list)):
+                gap_stop = c_ns[ri] + gap_samples[ri]
+                if gap_samples[ri]:
+                    _data[:, c_ns[ri] : gap_stop] = 0
                 if not raw_list[ri].preload:
                     # read the data directly into the buffer
-                    data_buffer = _data[:, c_ns[ri] : c_ns[ri + 1]]
+                    data_buffer = _data[:, gap_stop : c_ns[ri + 1]]
                     raw_list[ri]._read_segment(data_buffer=data_buffer)
                 else:
-                    _data[:, c_ns[ri] : c_ns[ri + 1]] = raw_list[ri]._data
+                    _data[:, gap_stop : c_ns[ri + 1]] = raw_list[ri]._data
             self._data = _data
             self.preload = True
 
@@ -3203,7 +3226,19 @@ class BaseRaw(
         annotations = self.annotations
         assert annotations.orig_time == self.info["meas_date"]
         edge_samps = list()
-        for ri, r in enumerate(raw_list):
+        gap_spans = list()
+        for ri, (r, gap) in enumerate(zip(raw_list, gap_samples)):
+            if gap:
+                gap_start = self.n_times
+                gap_spans.append((gap_start, gap))
+                edge_samps.append(gap_start)
+                self._first_samps = np.r_[self._first_samps, 0]
+                self._last_samps = np.r_[self._last_samps, gap - 1]
+                self._read_picks.append(np.arange(self.info["nchan"]))
+                self._raw_extras.append(
+                    {_VIRTUAL_GAP_KEY: True, "orig_nchan": self.info["nchan"]}
+                )
+                self._filenames.append(None)
             edge_samps.append(self.last_samp - self.first_samp + 1)
             annotations = _combine_annotations(
                 annotations,
@@ -3226,6 +3261,9 @@ class BaseRaw(
         if annotations.orig_time is None:
             annotations.onset -= self.first_samp / self.info["sfreq"]
         self.set_annotations(annotations)
+        for gap_start, gap in gap_spans:
+            onset = _sync_onset(self, gap_start / self.info["sfreq"], True)
+            self.annotations.append(onset, gap / self.info["sfreq"], "BAD_ACQ_SKIP")
         for edge_samp in edge_samps:
             onset = _sync_onset(self, edge_samp / self.info["sfreq"], True)
             logger.debug(
@@ -4365,6 +4403,29 @@ def _write_raw_buffer(fid, buf, cals, fmt):
     write_function(fid, FIFF.FIFF_DATA_BUFFER, buf)
 
 
+def _get_gap_samples(raws):
+    """Compute missing samples between consecutive raw recordings."""
+    sfreq = raws[0].info["sfreq"]
+    gaps = []
+    for ri, (left, right) in enumerate(zip(raws, raws[1:]), start=1):
+        left_date = left.info["meas_date"]
+        right_date = right.info["meas_date"]
+        if left_date is None or right_date is None:
+            raise ValueError("fill_gaps requires a measurement date for every raw")
+        # 采集日期对应样本零点，裁剪后的首末样本也必须计入时间差。
+        missing = (
+            (right_date - left_date).total_seconds() * sfreq
+            + right.first_samp
+            - left.last_samp
+            - 1
+        )
+        gap = int(np.rint(missing))
+        if gap < 0:
+            raise ValueError(f"raws[{ri - 1}] and raws[{ri}] overlap in time")
+        gaps.append(gap)
+    return gaps
+
+
 def _check_raw_compatibility(raw):
     """Ensure all instances of Raw have compatible parameters."""
     for ri in range(1, len(raw)):
@@ -4411,9 +4472,10 @@ def concatenate_raws(
     events_list: list | None = None,
     *,
     on_mismatch: Literal["raise", "warn", "ignore"] = "raise",
+    fill_gaps: bool = False,
     verbose: bool | str | int | None = None,
 ) -> "BaseRaw | tuple":
-    """Concatenate `~mne.io.Raw` instances as if they were continuous.
+    """Concatenate `~mne.io.Raw` instances, optionally preserving recording gaps.
 
     .. note:: If all ``raws`` have the same type, ``raws[0]`` is modified in-place to
               achieve the concatenation. If the types differ, a new
@@ -4444,6 +4506,13 @@ def concatenate_raws(
         instances.
 
         .. versionadded:: 0.24
+    fill_gaps : bool
+        If True, retain the elapsed time between recordings by inserting
+        zero-valued samples marked ``BAD_ACQ_SKIP``. Requires measurement dates
+        from the same clock and non-overlapping recordings. Gaps are rounded
+        to whole samples.
+        With ``preload=False``, the zeros are generated only when read;
+        preloading allocates the inserted samples in memory. Defaults to False.
     verbose : bool | str | int | None
         Control verbosity of the logging output. If ``None``, use the default
         verbosity level. See the :ref:`logging documentation <tut-logging>` and
@@ -4459,6 +4528,7 @@ def concatenate_raws(
     events : ndarray of int, shape (n_events, 3)
         The events. Only returned if ``event_list`` is not None.
     """
+    gap_samples = _get_gap_samples(raws) if fill_gaps else []
     for idx, raw in enumerate(raws[1:], start=1):
         _ensure_infos_match(
             info1=raws[0].info,
@@ -4474,6 +4544,13 @@ def concatenate_raws(
             )
         first, last = zip(*[(r.first_samp, r.last_samp) for r in raws])
         events = concatenate_events(events_list, first, last)
+        if fill_gaps:
+            offset = len(events_list[0])
+            cumulative_gap = 0
+            for gap, part in zip(gap_samples, events_list[1:]):
+                cumulative_gap += gap
+                events[offset : offset + len(part), 0] += cumulative_gap
+                offset += len(part)
 
     if not all(type(r) is type(raws[0]) for r in raws[1:]):
         from .array import RawArray
@@ -4485,7 +4562,7 @@ def concatenate_raws(
         raws[0] = RawArray(raws[0]._data, raws[0].info, first_samp=raws[0].first_samp)
         raws[0].set_annotations(annotations)
         preload = True
-    raws[0].append(raws[1:], preload)
+    raws[0].append(raws[1:], preload, fill_gaps=fill_gaps)
     out = raws[0]
 
     if events_list is None:

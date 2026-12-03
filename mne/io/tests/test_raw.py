@@ -1285,3 +1285,117 @@ def test_crop_reset_first_samp_alignment(
     assert raw.first_samp == 0
     assert raw.last_samp == raw.n_times - 1
     assert raw.get_data()[0, 0] == 600
+
+
+@pytest.mark.parametrize("first_samp", [0, 20])
+def test_concatenate_raws_fill_gaps(first_samp):
+    """Keep data, annotations, and events on the absolute timeline."""
+    info = create_info(["EEG 001"], sfreq=10, ch_types="eeg")
+    raws = [
+        RawArray(np.full((1, 10), value), info, first_samp=first_samp)
+        for value in (1.0, 2.0)
+    ]
+    for raw, meas_date, label in zip(raws, (1000, 1002), ("first", "second")):
+        raw.set_meas_date(meas_date)
+        raw.set_annotations(Annotations([0.4], [0.1], [label]))
+    first_event = first_samp + 4
+    events_list = [
+        np.array([[first_event, 0, 1]]),
+        np.array([[first_event, 0, 2]]),
+    ]
+
+    result, events = concatenate_raws(raws, events_list=events_list, fill_gaps=True)
+
+    assert result.n_times == 30
+    assert_array_equal(result.get_data()[0], [1] * 10 + [0] * 10 + [2] * 10)
+    assert_array_equal(events[:, 0], [first_event, first_samp + 24])
+    assert_allclose(
+        result.annotations.onset[result.annotations.description == "BAD_ACQ_SKIP"],
+        [first_samp / 10 + 1],
+    )
+    assert_allclose(
+        result.annotations.duration[result.annotations.description == "BAD_ACQ_SKIP"],
+        [1],
+    )
+    assert_allclose(
+        result.annotations.onset[result.annotations.description == "second"],
+        [first_samp / 10 + 2.4],
+    )
+    assert_array_equal(
+        result.get_data(reject_by_annotation="omit")[0], [1] * 10 + [2] * 10
+    )
+
+
+def test_concatenate_raws_fill_gaps_lazy(tmp_path):
+    """Read long gaps lazily and preserve their exclusion after saving."""
+    info = create_info(["EEG 001"], sfreq=10, ch_types="eeg")
+    paths = []
+    for index, value in enumerate((1.0, 2.0)):
+        raw = RawArray(np.full((1, 10), value), info)
+        raw.set_meas_date(1000 + index * (24 * 60 * 60 + 1))
+        path = tmp_path / f"part-{index}-raw.fif"
+        raw.save(path)
+        paths.append(path)
+    raws = [read_raw_fif(path, preload=False) for path in paths]
+
+    result = concatenate_raws(raws, fill_gaps=True)
+
+    assert not result.preload
+    assert result.n_times == 24 * 60 * 60 * 10 + 20
+    assert_array_equal(result.get_data(start=8, stop=12)[0], [1, 1, 0, 0])
+    assert_array_equal(result.get_data(start=result.n_times - 12)[0], [0, 0] + [2] * 10)
+
+    # 保存测试使用较小缺口，避免生成与此处长缺口等长的 FIF。
+    shorter = read_raw_fif(paths[0], preload=False)
+    following = read_raw_fif(paths[1], preload=False)
+    following.set_meas_date(1002)
+    shorter = concatenate_raws([shorter, following], fill_gaps=True)
+    saved = tmp_path / "joined-raw.fif"
+    shorter.save(saved)
+    restored = read_raw_fif(saved, preload=False)
+    assert_array_equal(restored.get_data()[0], [1] * 10 + [0] * 10 + [2] * 10)
+    assert sum(restored.annotations.description == "BAD_ACQ_SKIP") == 1
+    assert_array_equal(
+        restored.get_data(reject_by_annotation="omit")[0], [1] * 10 + [2] * 10
+    )
+
+
+def test_concatenate_raws_fill_gaps_multiple():
+    """Keep cumulative event offsets across unequal recording gaps."""
+    info = create_info(["EEG 001"], sfreq=10, ch_types="eeg")
+    raws = []
+    for meas_date in (1000, 1002, 1005):
+        raw = RawArray(np.ones((1, 10)), info)
+        raw.set_meas_date(meas_date)
+        raws.append(raw)
+    events_list = [np.array([[4, 0, index]]) for index in (1, 2, 3)]
+
+    joined, events = concatenate_raws(raws, events_list=events_list, fill_gaps=True)
+
+    assert joined.n_times == 60
+    assert_array_equal(events[:, 0], [4, 24, 54])
+    assert_allclose(
+        joined.annotations.duration[joined.annotations.description == "BAD_ACQ_SKIP"],
+        [1, 2],
+    )
+
+
+def test_concatenate_raws_fill_gaps_invalid():
+    """Reject missing dates and overlapping recordings without mutation."""
+    info = create_info(["EEG 001"], sfreq=10, ch_types="eeg")
+    left = RawArray(np.ones((1, 10)), info)
+    right = RawArray(np.ones((1, 10)), info)
+    left.set_meas_date(1000)
+    with pytest.raises(ValueError, match="measurement date"):
+        concatenate_raws([left, right], fill_gaps=True)
+    assert left.n_times == 10
+
+    right.set_meas_date(1000)
+    with pytest.raises(ValueError, match="overlap"):
+        concatenate_raws([left, right], fill_gaps=True)
+    assert left.n_times == 10
+
+    right.set_meas_date(1001)
+    joined = concatenate_raws([left, right], fill_gaps=True)
+    assert joined.n_times == 20
+    assert "BAD_ACQ_SKIP" not in joined.annotations.description
